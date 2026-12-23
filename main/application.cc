@@ -758,6 +758,12 @@ void Application::InitializeProtocol() {
                         } else {
                             SetDeviceState(kDeviceStateListening);
                         }
+                    } else if (GetDeviceState() == kDeviceStateListening) {
+                        if (listening_mode_ == kListeningModeManualStop) {
+                            SetDeviceState(kDeviceStateIdle);
+                        } else {
+                            StartListeningAudio();
+                        }
                     }
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
@@ -794,8 +800,13 @@ void Application::InitializeProtocol() {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                std::string emo_val = emotion->valuestring;
+                Schedule([this, display, emotion_str = std::move(emo_val)]() {
                     display->SetEmotion(emotion_str.c_str());
+                    if (emotion_str == "thinking" && GetDeviceState() == kDeviceStateListening) {
+                        audio_service_.EnableVoiceProcessing(false);
+                        display->SetStatus("Pensando...");
+                    }
                 });
             }
         } else if (strcmp(type->valuestring, "mcp") == 0) {
