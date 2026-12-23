@@ -3,6 +3,7 @@
 #include "cjson_utils.h"
 #include "protocols/protocol.h"
 #include "settings.h"
+#include "ssid_manager.h"
 #include "system_info.h"
 
 #include <freertos/FreeRTOS.h>
@@ -321,6 +322,27 @@ NetworkResult<> Ota::CheckVersion() {
         if (cJSON_IsString(ro_ssid)) {
             if (wifi_write.GetString("home_ssid") != ro_ssid->valuestring) {
                 wifi_write.SetString("home_ssid", ro_ssid->valuestring);
+            }
+        }
+    }
+
+    cJSON *wifi_add = cJSON_GetObjectItem(root, "wifi_add");
+    if (cJSON_IsObject(wifi_add)) {
+        cJSON *wa_ssid = cJSON_GetObjectItem(wifi_add, "ssid");
+        cJSON *wa_pwd = cJSON_GetObjectItem(wifi_add, "password");
+        if (cJSON_IsString(wa_ssid) && wa_ssid->valuestring[0] != '\0' && cJSON_IsString(wa_pwd)) {
+            auto& mgr = SsidManager::GetInstance();
+            bool already_same = false;
+            for (const auto& item : mgr.GetSsidList()) {
+                if (item.ssid == wa_ssid->valuestring && item.password == wa_pwd->valuestring) {
+                    already_same = true;
+                    break;
+                }
+            }
+            if (!already_same) {
+                mgr.AddSsid(wa_ssid->valuestring, wa_pwd->valuestring);
+                ESP_LOGI(TAG, "Provisioned additional WiFi SSID '%s' into NVS (total=%d)",
+                         wa_ssid->valuestring, static_cast<int>(mgr.GetSsidList().size()));
             }
         }
     }
