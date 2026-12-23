@@ -15,6 +15,7 @@
 #include <esp_efuse.h>
 #include <esp_efuse_table.h>
 #include <esp_heap_caps.h>
+#include <esp_wifi.h>
 #include <http_parser.h>
 #include <strings.h>
 #ifdef SOC_HMAC_SUPPORTED
@@ -119,6 +120,15 @@ std::unique_ptr<Http> Ota::SetupHttp() {
     return http;
 }
 
+static std::string GetCurrentStaSsid() {
+    wifi_ap_record_t ap_info{};
+    if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
+        ap_info.ssid[sizeof(ap_info.ssid) - 1] = '\0';
+        return std::string(reinterpret_cast<const char*>(ap_info.ssid));
+    }
+    return {};
+}
+
 // Device-facing OTA contract: docs/ota.md.
 NetworkResult<> Ota::CheckVersion() {
     auto& board = Board::GetInstance();
@@ -128,18 +138,39 @@ NetworkResult<> Ota::CheckVersion() {
     current_version_ = app_desc->version;
     ESP_LOGI(TAG, "Current version: %s", current_version_.c_str());
 
-    std::string url = GetCheckVersionUrl();
-    if (url.empty() || !IsValidUrl(url)) {
+    std::string primary_url = GetCheckVersionUrl();
+    if (primary_url.empty() || !IsValidUrl(primary_url)) {
         ESP_LOGE(TAG, "Check version URL is not properly set");
         return std::unexpected(NetworkError::InvalidArgument());
     }
 
-    auto http = SetupHttp();
+    Settings wifi_roam("wifi", false);
+    std::string remote_url = wifi_roam.GetString("remote_ota_url");
+    std::string remote_token = wifi_roam.GetString("remote_ota_token");
+    std::string home_ssid = wifi_roam.GetString("home_ssid");
+    std::string current_ssid = GetCurrentStaSsid();
 
-    std::string data = board.GetSystemInfoJson();
-    const auto root_start = data.find_first_not_of(" \r\n\t");
-    const auto root_end = data.find_last_not_of(" \r\n\t");
-    if (root_start != std::string::npos && data[root_start] == '{' && data[root_end] == '}') {
+    struct OtaCandidate {
+        std::string url;
+        std::string token;
+    };
+    std::vector<OtaCandidate> candidates;
+    const bool valid_remote = !remote_url.empty() && IsValidUrl(remote_url) && remote_url != primary_url;
+    const bool away_from_home = valid_remote && !home_ssid.empty() && !current_ssid.empty() && current_ssid != home_ssid;
+    if (away_from_home) {
+        candidates.push_back({remote_url, remote_token});
+        candidates.push_back({primary_url, ""});
+    } else {
+        candidates.push_back({primary_url, ""});
+        if (valid_remote) {
+            candidates.push_back({remote_url, remote_token});
+        }
+    }
+
+    std::string payload_json = board.GetSystemInfoJson();
+    const auto root_start = payload_json.find_first_not_of(" \r\n\t");
+    const auto root_end = payload_json.find_last_not_of(" \r\n\t");
+    if (root_start != std::string::npos && payload_json[root_start] == '{' && payload_json[root_end] == '}') {
         CJsonUniquePtr protocol(cJSON_CreateObject());
         if (protocol == nullptr) {
             return std::unexpected(NetworkError::ProtocolError());
@@ -151,30 +182,49 @@ NetworkResult<> Ota::CheckVersion() {
         }
         // The board returns a root object. Append the serialized property without building
         // a second tree of device/partition information on memory-constrained targets.
-        const auto first_property = data.find_first_not_of(" \r\n\t", root_start + 1);
-        data.insert(root_end, std::string(first_property == root_end ? "" : ",") +
+        const auto first_property = payload_json.find_first_not_of(" \r\n\t", root_start + 1);
+        payload_json.insert(root_end, std::string(first_property == root_end ? "" : ",") +
                                   "\"protocol\":" + encoded.get());
     }
-    std::string method = data.length() > 0 ? "POST" : "GET";
-    http->SetContent(std::move(data));
+    std::string method = payload_json.length() > 0 ? "POST" : "GET";
 
-    if (auto opened = http->Open(method, url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
-        return opened;
-    }
+    NetworkResult<> last_err = std::unexpected(NetworkError::ProtocolError());
+    std::string data;
+    bool got_ok = false;
+    for (const auto& cand : candidates) {
+        auto http = SetupHttp();
+        if (!cand.token.empty()) {
+            http->SetHeader("Authorization", ("Bearer " + cand.token).c_str());
+        }
+        http->SetContent(std::string(payload_json));
 
-    auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return std::unexpected(status_code.error());
+        if (auto opened = http->Open(method, cand.url); !opened) {
+            ESP_LOGW(TAG, "OTA %s failed to open: %s", cand.url.c_str(), opened.error().ToString().c_str());
+            last_err = opened;
+            continue;
+        }
+        auto status_code = http->GetStatusCode();
+        if (!status_code) {
+            ESP_LOGW(TAG, "OTA %s failed status read: %s", cand.url.c_str(), status_code.error().ToString().c_str());
+            http->Close();
+            last_err = std::unexpected(status_code.error());
+            continue;
+        }
+        if (*status_code != 200) {
+            ESP_LOGW(TAG, "OTA %s returned HTTP %d", cand.url.c_str(), *status_code);
+            http->Close();
+            last_err = std::unexpected(NetworkError::HttpFailed(*status_code));
+            continue;
+        }
+        data = http->ReadAll();
+        http->Close();
+        got_ok = true;
+        ESP_LOGI(TAG, "OTA synced via %s (ssid=%s)", cand.url.c_str(), current_ssid.c_str());
+        break;
     }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to check version, status code: %d", *status_code);
-        return std::unexpected(NetworkError::HttpFailed(*status_code));
+    if (!got_ok) {
+        return last_err;
     }
-
-    data = http->ReadAll();
-    http->Close();
 
     // Response: { "firmware": { "version": "1.0.0", "url": "http://" } }
     // Parse the JSON response and check if the version is newer
@@ -252,6 +302,29 @@ NetworkResult<> Ota::CheckVersion() {
         ESP_LOGI(TAG, "No websocket section found!");
     }
 
+    cJSON *remote_fb = cJSON_GetObjectItem(root, "remote_fallback");
+    if (cJSON_IsObject(remote_fb)) {
+        Settings wifi_write("wifi", true);
+        cJSON *ro_url = cJSON_GetObjectItem(remote_fb, "ota_url");
+        if (cJSON_IsString(ro_url) && IsValidUrl(ro_url->valuestring)) {
+            if (wifi_write.GetString("remote_ota_url") != ro_url->valuestring) {
+                wifi_write.SetString("remote_ota_url", ro_url->valuestring);
+            }
+        }
+        cJSON *ro_tok = cJSON_GetObjectItem(remote_fb, "token");
+        if (cJSON_IsString(ro_tok)) {
+            if (wifi_write.GetString("remote_ota_token") != ro_tok->valuestring) {
+                wifi_write.SetString("remote_ota_token", ro_tok->valuestring);
+            }
+        }
+        cJSON *ro_ssid = cJSON_GetObjectItem(remote_fb, "home_ssid");
+        if (cJSON_IsString(ro_ssid)) {
+            if (wifi_write.GetString("home_ssid") != ro_ssid->valuestring) {
+                wifi_write.SetString("home_ssid", ro_ssid->valuestring);
+            }
+        }
+    }
+
     has_server_time_ = false;
     cJSON *server_time = cJSON_GetObjectItem(root, "server_time");
     if (cJSON_IsObject(server_time)) {
@@ -271,6 +344,8 @@ NetworkResult<> Ota::CheckVersion() {
             tv.tv_sec = (time_t)(ts / 1000);  // 转换毫秒为秒
             tv.tv_usec = (suseconds_t)((long long)ts % 1000) * 1000;  // 剩余的毫秒转换为微秒
             settimeofday(&tv, NULL);
+            Settings clk_cfg("clock_mem", true);
+            clk_cfg.SetInt("epoch", static_cast<int>(tv.tv_sec));
             has_server_time_ = true;
         }
     } else {

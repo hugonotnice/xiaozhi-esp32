@@ -1,6 +1,8 @@
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_attr.h>
 #include <material_symbols.h>
+#include <sys/time.h>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -17,7 +19,25 @@
 
 #define TAG "Display"
 
+RTC_DATA_ATTR static int64_t s_rtc_saved_epoch = 0;
+
 LvglDisplay::LvglDisplay() {
+    // Restore persistent clock from RTC RAM or NVS immediately before Wi-Fi connects (0 ms wait)
+    time_t cur_t = time(NULL);
+    if (cur_t < 1700000000LL) {
+        int64_t restored = s_rtc_saved_epoch;
+        if (restored < 1700000000LL) {
+            Settings clk_cfg("clock_mem", false);
+            restored = static_cast<int64_t>(clk_cfg.GetInt("epoch", 0));
+        }
+        if (restored >= 1700000000LL) {
+            struct timeval tv {};
+            tv.tv_sec = static_cast<time_t>(restored);
+            tv.tv_usec = 0;
+            settimeofday(&tv, nullptr);
+            s_rtc_saved_epoch = restored;
+        }
+    }
     dynamic_glyph_cache_ = std::make_unique<DynamicGlyphCache>();
     // Notification timer
     esp_timer_create_args_t notification_timer_args = {
@@ -213,12 +233,20 @@ void LvglDisplay::UpdateStatusBar(bool update_all) {
         }
     }
 
-    // Update time — show HH:MM when idle; refresh immediately on state
-    // transitions (update_all=true) and on every minute change thereafter.
-    if (app.GetDeviceState() == kDeviceStateIdle) {
+    // Update time — show HH:MM immediately from RTC/NVS across boot, activating, and idle;
+    // refresh on state transitions (update_all=true) and every minute change thereafter.
+    const auto dev_state = app.GetDeviceState();
+    if (dev_state == kDeviceStateIdle || dev_state == kDeviceStateStarting || dev_state == kDeviceStateActivating) {
         time_t now = time(NULL);
         struct tm* tm_now = localtime(&now);
         if (tm_now->tm_year >= 2025 - 1900) {
+            s_rtc_saved_epoch = static_cast<int64_t>(now);
+            static time_t s_last_nvs_clock = 0;
+            if ((now - s_last_nvs_clock) >= 30) {
+                s_last_nvs_clock = now;
+                Settings clk_cfg("clock_mem", true);
+                clk_cfg.SetInt("epoch", static_cast<int>(now));
+            }
             int cur_min = tm_now->tm_hour * 60 + tm_now->tm_min;
             if (update_all || cur_min != last_displayed_clock_min_) {
                 last_displayed_clock_min_ = cur_min;
@@ -314,7 +342,7 @@ void LvglDisplay::SetPowerSaveMode(bool on) {
         SetEmotion("sleepy");
     } else {
         SetChatMessage("system", "");
-        SetEmotion("neutral");
+        SetEmotion("sleepy");
     }
 }
 

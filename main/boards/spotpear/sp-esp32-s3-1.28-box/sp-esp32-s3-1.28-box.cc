@@ -26,6 +26,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "power_manager.h"
+#include "soc/usb_serial_jtag_struct.h"
 
 #define TAG "Spotpear_ESP32_S3_1_28_BOX"
 
@@ -124,9 +125,50 @@ public:
         SpiLcdDisplay::SetupUI();
 
         DisplayLockGuard lock(this);
-        // 由于屏幕是圆的，所以状态栏需要增加左右内边距
-        lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES * 0.33, 0);
-        lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES * 0.33, 0);
+        // Pure OLED black canvas so 168x168 Joselito sprites blend seamlessly without rectangle borders
+        lv_obj_t* screen = lv_screen_active();
+        if (screen != nullptr) {
+            lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
+        }
+        if (container_ != nullptr) {
+            lv_obj_set_style_bg_color(container_, lv_color_black(), 0);
+        }
+        if (content_ != nullptr) {
+            lv_obj_set_style_bg_color(content_, lv_color_black(), 0);
+        }
+        // Round bezel safe top inset: keep clock, Wi-Fi and battery clear of 240x240 circular edge
+        if (top_bar_ != nullptr) {
+            lv_obj_set_style_bg_color(top_bar_, lv_color_black(), 0);
+            lv_obj_set_style_pad_top(top_bar_, 14, 0);
+            lv_obj_set_style_pad_left(top_bar_, LV_HOR_RES * 0.24, 0);
+            lv_obj_set_style_pad_right(top_bar_, LV_HOR_RES * 0.24, 0);
+        }
+        if (status_bar_ != nullptr) {
+            lv_obj_set_style_pad_top(status_bar_, 14, 0);
+            lv_obj_set_style_pad_left(status_bar_, LV_HOR_RES * 0.24, 0);
+            lv_obj_set_style_pad_right(status_bar_, LV_HOR_RES * 0.24, 0);
+        }
+        if (status_label_ != nullptr) {
+            lv_obj_set_width(status_label_, LV_HOR_RES * 0.44);
+            lv_obj_set_style_text_color(status_label_, lv_color_hex(0xF3F4F1), 0);
+        }
+        if (notification_label_ != nullptr) {
+            lv_obj_set_width(notification_label_, LV_HOR_RES * 0.56);
+            lv_obj_set_style_text_color(notification_label_, lv_color_hex(0xF3F4F1), 0);
+        }
+        if (network_label_ != nullptr) {
+            lv_obj_set_style_text_color(network_label_, lv_color_hex(0x52B4FD), 0);
+        }
+        if (battery_label_ != nullptr) {
+            lv_obj_set_style_text_color(battery_label_, lv_color_hex(0xA6E3A1), 0);
+        }
+        if (emoji_box_ != nullptr) {
+            lv_obj_set_size(emoji_box_, 168, 168);
+            lv_obj_align(emoji_box_, LV_ALIGN_CENTER, 0, 12);
+        }
+        if (emoji_image_ != nullptr) {
+            lv_obj_center(emoji_image_);
+        }
     }
 };
 
@@ -177,7 +219,11 @@ private:
     void InitializePowerManager() {
         power_manager_ = new PowerManager(BATTERY_CHARGING_PIN, ADC_CHANNEL_0);
         power_manager_->OnChargingStatusChanged([this](bool is_charging) {
-            if (is_charging) {
+            static uint32_t last_sof = 0;
+            const uint32_t cur_sof = USB_SERIAL_JTAG.fram_num.sof_frame_index;
+            const bool usb_active = (cur_sof != last_sof);
+            last_sof = cur_sof;
+            if (is_charging || usb_active) {
                 power_save_timer_->SetEnabled(false);
             } else {
                 power_save_timer_->SetEnabled(true);
@@ -343,7 +389,7 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
         ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_handle, true));
-        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_handle, true, false));
+        ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_handle, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
 
         uint8_t data_0x62[] = { 0x18, 0x0D, 0x71, 0xED, 0x70, 0x70, 0x18, 0x0F, 0x71, 0xEF, 0x70, 0x70 };
@@ -352,7 +398,7 @@ private:
         uint8_t data_0x63[] = { 0x18, 0x11, 0x71, 0xF1, 0x70, 0x70, 0x18, 0x13, 0x71, 0xF3, 0x70, 0x70 };
         esp_lcd_panel_io_tx_param(io_handle, 0x63, data_0x63, sizeof(data_0x63));
 
-        uint8_t data_0x36[] = { 0x48};
+        uint8_t data_0x36[] = { 0x88};
         esp_lcd_panel_io_tx_param(io_handle, 0x36, data_0x36, sizeof(data_0x36));
 
         // uint8_t data_0x74[] = { 0x10, 0x85, 0x80, 0x00, 0x00, 0x4E, 0x00};
@@ -372,12 +418,16 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
-            // During startup (before connected), pressing BOOT button enters Wi-Fi config mode without reboot
             if (app.GetDeviceState() == kDeviceStateStarting) {
-                EnterWifiConfigMode();
                 return;
             }
             app.ToggleChatState();
+        });
+        boot_button_.OnLongPress([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting || app.GetDeviceState() == kDeviceStateIdle) {
+                EnterWifiConfigMode();
+            }
         });
     }
 
@@ -394,9 +444,7 @@ public:
         InitializeSpi();
         InitializeGc9a01Display();
         InitializeButtons();
-        if (GetBacklight()) {
-            GetBacklight()->RestoreBrightness();
-        }
+        // Backlight stays off until Application::Initialize() finishes SetupUI() + CheckAssetsVersion()
 
         // 显示和背光可用后再初始化省电逻辑，避免空指针
         InitializePowerSaveTimer();
@@ -470,8 +518,18 @@ public:
         }
         
         static bool last_discharging = false;
-        charging = power_manager_->IsCharging();
-        discharging = power_manager_->IsDischarging();
+        static uint32_t last_sof = 0;
+        static int64_t last_usb_seen_us = 0;
+        const int64_t now_us = esp_timer_get_time();
+        const uint32_t cur_sof = USB_SERIAL_JTAG.fram_num.sof_frame_index;
+        if (cur_sof != last_sof) {
+            last_sof = cur_sof;
+            last_usb_seen_us = now_us;
+        }
+        const bool usb_present = (last_usb_seen_us > 0) && ((now_us - last_usb_seen_us) < 3000000LL);
+
+        charging = power_manager_->IsCharging() || usb_present;
+        discharging = !charging && power_manager_->IsDischarging();
         if (discharging != last_discharging) {
             power_save_timer_->SetEnabled(discharging);
             last_discharging = discharging;

@@ -101,8 +101,8 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
                              int width, int height, int offset_x, int offset_y, bool mirror_x,
                              bool mirror_y, bool swap_xy)
     : LcdDisplay(panel_io, panel, width, height) {
-    // draw white
-    std::vector<uint16_t> buffer(width_, 0xFFFF);
+    // draw pure OLED black so boot never flashes glaring white
+    std::vector<uint16_t> buffer(width_, 0x0000);
     for (int y = 0; y < height_; y++) {
         esp_lcd_panel_draw_bitmap(panel_, 0, y, width_, y + 1, buffer.data());
     }
@@ -1260,6 +1260,13 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
 
             emotion_uses_image_ = true;
             ShowEmotion();
+            lv_obj_update_layout(emoji_box_);
+            ESP_LOGI(TAG, "SetEmotion('%s') %dx%d box(%ld,%ld,%ld,%ld) img(%ld,%ld,%ld,%ld)",
+                     emotion, (int)gif_controller_->width(), (int)gif_controller_->height(),
+                     (long)lv_obj_get_x(emoji_box_), (long)lv_obj_get_y(emoji_box_),
+                     (long)lv_obj_get_width(emoji_box_), (long)lv_obj_get_height(emoji_box_),
+                     (long)lv_obj_get_x(emoji_image_), (long)lv_obj_get_y(emoji_image_),
+                     (long)lv_obj_get_width(emoji_image_), (long)lv_obj_get_height(emoji_image_));
             shown = true;
         } else {
             // Keep a valid label fallback instead of a freed GIF descriptor.

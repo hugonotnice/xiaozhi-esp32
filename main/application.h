@@ -7,6 +7,7 @@
 #include <esp_timer.h>
 
 #include <string>
+#include <atomic>
 #include <mutex>
 #include <deque>
 #include <memory>
@@ -171,6 +172,12 @@ private:
 
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
+    std::atomic<bool> ota_sync_pending_{false};
+    std::atomic<bool> ota_bg_running_{false};
+    int64_t ota_last_retry_us_ = 0;
+    std::atomic<int64_t> alert_clear_at_us_{0};
+
+    void StartBackgroundOtaSync();
 
 
     // Event handlers

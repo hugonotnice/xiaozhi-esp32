@@ -70,8 +70,6 @@ void Application::Initialize() {
     // Setup the display
     auto display = board.GetDisplay();
     display->SetupUI();
-    // Print board name/version info
-    display->SetChatMessage("system", SystemInfo::GetUserAgent().c_str());
 
     // Setup the audio service
     auto codec = board.GetAudioCodec();
@@ -131,26 +129,16 @@ void Application::Initialize() {
 
         switch (event) {
             case NetworkEvent::Scanning:
-                display->ShowNotification(Lang::Strings::SCANNING_WIFI, 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_DISCONNECTED);
                 break;
             case NetworkEvent::Connecting: {
                 if (data.empty()) {
                     // Cellular network - registering without carrier info yet
                     display->SetStatus(Lang::Strings::REGISTERING_NETWORK);
-                } else {
-                    // WiFi or cellular with carrier info
-                    std::string msg = Lang::Strings::CONNECT_TO;
-                    msg += data;
-                    msg += "...";
-                    display->ShowNotification(msg.c_str(), 30000);
                 }
                 break;
             }
             case NetworkEvent::Connected: {
-                std::string msg = Lang::Strings::CONNECTED_TO;
-                msg += data;
-                display->ShowNotification(msg.c_str(), 30000);
                 xEventGroupSetBits(event_group_, MAIN_EVENT_NETWORK_CONNECTED);
                 break;
             }
@@ -188,8 +176,12 @@ void Application::Initialize() {
     // Start network asynchronously
     board.StartNetwork();
 
-    // Update the status bar immediately to show the network state
+    // Update the status bar immediately so RTC/NVS clock, Wi-Fi and battery are painted
+    // BEFORE smoothly fading the backlight on (zero flash, product-grade startup).
     display->UpdateStatusBar(true);
+    if (auto bl = board.GetBacklight()) {
+        bl->RestoreBrightness();
+    }
 }
 
 void Application::Run() {
@@ -301,6 +293,19 @@ void Application::Run() {
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
+            const int64_t now_us = esp_timer_get_time();
+            const int64_t clear_at = alert_clear_at_us_.load();
+            if (clear_at > 0 && now_us >= clear_at) {
+                DismissAlert();
+            }
+
+            if (ota_sync_pending_.load() && GetDeviceState() == kDeviceStateIdle &&
+                activation_task_handle_ == nullptr && !ota_bg_running_.load() &&
+                (now_us - ota_last_retry_us_) >= 45000000LL) {
+                ota_last_retry_us_ = now_us;
+                StartBackgroundOtaSync();
+            }
+
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
                 SystemInfo::PrintHeapStats();
@@ -335,6 +340,8 @@ void Application::HandleNetworkConnectedEvent() {
                 vTaskDelete(NULL);
             },
             "activation", 4096 * 2, this, 2, &activation_task_handle_);
+    } else if (ota_sync_pending_.load()) {
+        ota_last_retry_us_ = 0;
     }
 
     // Update the status bar immediately to show the network state
@@ -365,7 +372,7 @@ void Application::HandleActivationDoneEvent() {
     SystemInfo::PrintHeapStats();
     SetDeviceState(kDeviceStateIdle);
 
-    has_server_time_ = ota_->HasServerTime();
+    has_server_time_ = (ota_ && ota_->HasServerTime()) || (time(NULL) >= 1700000000LL);
 
     // Protocol start may have already raised MAIN_EVENT_ERROR. Do not replace
     // that alert with the "ready" UI/sound — the main loop can process both
@@ -373,25 +380,53 @@ void Application::HandleActivationDoneEvent() {
     const bool has_error = !last_error_message_.empty();
     if (!startup_completed_) {
         startup_completed_ = true;
-        pending_startup_wake_word_hint_ = !has_error;
+        pending_startup_wake_word_hint_ = false;
     }
     if (!has_error) {
         auto display = Board::GetInstance().GetDisplay();
-        std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
-        display->ShowNotification(message.c_str());
         display->SetChatMessage("system", "");
+        display->UpdateStatusBar(true);
     }
 
     // Release OTA object after activation is complete
     ota_.reset();
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+}
 
-    if (!has_error) {
-        Schedule([this]() {
-            // Play the success sound to indicate the device is ready
-            audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
-        });
+void Application::StartBackgroundOtaSync() {
+    if (ota_bg_running_.exchange(true)) {
+        return;
+    }
+    BaseType_t rc = xTaskCreate(
+        [](void* arg) {
+            Application* app = static_cast<Application*>(arg);
+            Ota bg_ota;
+            auto check = bg_ota.CheckVersion();
+            if (check) {
+                bg_ota.MarkCurrentVersionValid();
+                app->ota_sync_pending_.store(false);
+                const bool has_new = bg_ota.HasNewVersion();
+                const std::string fw_url = bg_ota.GetFirmwareUrl();
+                const std::string fw_ver = bg_ota.GetFirmwareVersion();
+                app->Schedule([app, has_new, fw_url, fw_ver]() {
+                    app->has_server_time_ = true;
+                    Board::GetInstance().GetDisplay()->UpdateStatusBar(true);
+                    if (has_new && app->GetDeviceState() == kDeviceStateIdle) {
+                        app->UpgradeFirmware(fw_url, fw_ver);
+                    }
+                });
+            } else {
+                app->ota_sync_pending_.store(true);
+                ESP_LOGW(TAG, "Background OTA unreachable (%s); staying ready in local standby",
+                         check.error().ToString().c_str());
+            }
+            app->ota_bg_running_.store(false);
+            vTaskDelete(NULL);
+        },
+        "ota_bg", 4096 * 2, this, 2, nullptr);
+    if (rc != pdPASS) {
+        ota_bg_running_.store(false);
     }
 }
 
@@ -402,7 +437,19 @@ void Application::ActivationTask() {
     // Check for new assets version
     CheckAssetsVersion();
 
-    // Check for new firmware version
+    Settings ws_cfg("websocket", false);
+    const bool has_cached_ws = !ws_cfg.GetString("url").empty();
+    if (has_cached_ws) {
+        // Fast consumer boot: enter ready standby immediately using cached LAN WebSocket config
+        // and sync OTA clock/version silently in the background.
+        InitializeProtocol();
+        xEventGroupSetBits(event_group_, MAIN_EVENT_ACTIVATION_DONE);
+        ota_last_retry_us_ = esp_timer_get_time();
+        StartBackgroundOtaSync();
+        return;
+    }
+
+    // Fresh NVS without cached WebSocket URL: bounded non-disruptive check
     CheckNewVersion();
 
     // Initialize the protocol
@@ -480,55 +527,33 @@ void Application::CheckAssetsVersion() {
 }
 
 void Application::CheckNewVersion() {
-    const int MAX_RETRY = 10;
+    const int MAX_RETRY = 2;
     int retry_count = 0;
-    int retry_delay = 10;  // Initial retry delay in seconds
+    int retry_delay = 2;
 
     auto& board = Board::GetInstance();
     while (true) {
         auto display = board.GetDisplay();
-        display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
-
         auto check = ota_->CheckVersion();
         if (!check) {
             retry_count++;
+            ESP_LOGW(TAG, "Check new version failed (%s), attempt %d/%d",
+                     check.error().ToString().c_str(), retry_count, MAX_RETRY);
             if (retry_count >= MAX_RETRY) {
-                ESP_LOGE(TAG, "Too many retries, exit version check");
+                ota_sync_pending_.store(true);
+                ota_last_retry_us_ = esp_timer_get_time();
                 return;
             }
-
-            const auto& err = check.error();
-            char error_message[160];
-            int error_message_length =
-                snprintf(error_message, sizeof(error_message), "%s", err.ToString().c_str());
-            if (error_message_length < 0 ||
-                error_message_length >= static_cast<int>(sizeof(error_message))) {
-                snprintf(error_message, sizeof(error_message), "%s", err.Message());
-            }
-
-            char buffer[320];
-            int alert_message_length =
-                snprintf(buffer, sizeof(buffer), Lang::Strings::CHECK_NEW_VERSION_FAILED,
-                         retry_delay, error_message);
-            if (alert_message_length < 0 ||
-                alert_message_length >= static_cast<int>(sizeof(buffer))) {
-                snprintf(buffer, sizeof(buffer), "%s", err.Message());
-            }
-            Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
-
-            ESP_LOGW(TAG, "Check new version failed, retry in %d seconds (%d/%d)", retry_delay,
-                     retry_count, MAX_RETRY);
             for (int i = 0; i < retry_delay; i++) {
                 vTaskDelay(pdMS_TO_TICKS(1000));
                 if (GetDeviceState() == kDeviceStateIdle) {
-                    break;
+                    return;
                 }
             }
-            retry_delay *= 2;  // Double the retry delay
             continue;
         }
+        ota_sync_pending_.store(false);
         retry_count = 0;
-        retry_delay = 10;  // Reset retry delay
 
         if (ota_->HasNewVersion()) {
             if (UpgradeFirmware(ota_->GetFirmwareUrl(), ota_->GetFirmwareVersion())) {
@@ -573,11 +598,12 @@ void Application::InitializeProtocol() {
     auto display = board.GetDisplay();
     auto codec = board.GetAudioCodec();
 
-    display->SetStatus(Lang::Strings::LOADING_PROTOCOL);
+    Settings ws_cfg("websocket", false);
+    const bool has_cached_ws = !ws_cfg.GetString("url").empty();
 
-    if (ota_->HasMqttConfig()) {
+    if (ota_ && ota_->HasMqttConfig()) {
         protocol_ = std::make_unique<MqttProtocol>();
-    } else if (ota_->HasWebsocketConfig()) {
+    } else if ((ota_ && ota_->HasWebsocketConfig()) || has_cached_ws) {
         protocol_ = std::make_unique<WebsocketProtocol>();
     } else {
         ESP_LOGW(TAG, "No protocol specified in the OTA config, using MQTT");
@@ -853,18 +879,26 @@ void Application::Alert(const char* status, const char* message, const char* emo
     display->SetStatus(status);
     display->SetEmotion(emotion);
     display->SetChatMessage("system", message);
+    const auto state = GetDeviceState();
+    if (state != kDeviceStateWifiConfiguring && state != kDeviceStateUpgrading) {
+        alert_clear_at_us_.store(esp_timer_get_time() + 4000000LL);
+    } else {
+        alert_clear_at_us_.store(0);
+    }
     if (!sound.empty()) {
         audio_service_.PlaySound(sound);
     }
 }
 
 void Application::DismissAlert() {
+    alert_clear_at_us_.store(0);
     last_error_message_.clear();
     if (GetDeviceState() == kDeviceStateIdle) {
         auto display = Board::GetInstance().GetDisplay();
         display->SetStatus(Lang::Strings::STANDBY);
-        display->SetEmotion("neutral");
+        display->SetEmotion("sleepy");
         display->SetChatMessage("system", "");
+        display->UpdateStatusBar(true);
     }
 }
 
@@ -1111,19 +1145,19 @@ void Application::HandleStateChangedEvent() {
                 display->SetStatus(Lang::Strings::STANDBY);
                 display->ClearChatMessages();  // Clear messages first
                 display->SetEmotion(
-                    "neutral");  // Then set emotion (wechat mode checks child count)
+                    "sleepy");  // Pose 4 sleeping blep when idle!
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
-            display->SetEmotion("neutral");
+            display->SetEmotion("thinking");
             display->SetChatMessage("system", "");
             break;
         case kDeviceStateListening:
             display->SetStatus(Lang::Strings::LISTENING);
-            display->SetEmotion("neutral");
+            display->SetEmotion("listening");  // Pose 3 raised paw when listening!
 
             // Make sure the audio processor is running
             if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
@@ -1142,6 +1176,7 @@ void Application::HandleStateChangedEvent() {
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
+            display->SetEmotion("happy");  // Pose 1 sitting happy while speaking
             break;
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);

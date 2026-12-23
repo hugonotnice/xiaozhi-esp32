@@ -223,7 +223,7 @@ void LvglGif::NextFrame() {
     // Render current frame
     if (gif_->canvas) {
         gd_render_frame(gif_, gif_->canvas);
-        
+
         // Call frame callback if set
         if (frame_callback_) {
             frame_callback_();

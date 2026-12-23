@@ -25,8 +25,8 @@
 
 #define DISPLAY_WIDTH   240
 #define DISPLAY_HEIGHT  240
-#define DISPLAY_MIRROR_X true
-#define DISPLAY_MIRROR_Y false
+#define DISPLAY_MIRROR_X false
+#define DISPLAY_MIRROR_Y true
 #define DISPLAY_SWAP_XY false
 
 #define DISPLAY_OFFSET_X  0
@@ -47,7 +47,7 @@
 #define TP_PIN_NUM_TP_RST   (GPIO_NUM_6)
 #define TP_PIN_NUM_TP_INT   (GPIO_NUM_12)
 
-#define DISPLAY_SPI_SCLK_HZ     (40 * 1000 * 1000)
+#define DISPLAY_SPI_SCLK_HZ     (26666667)
 
 // 电量检测相关引脚定义
 #define BATTERY_ADC_PIN         GPIO_NUM_1  // 电池电压检测ADC引脚
