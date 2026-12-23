@@ -145,8 +145,8 @@ NetworkResult<> Ota::CheckVersion() {
     }
 
     Settings wifi_roam("wifi", false);
-    std::string remote_url = wifi_roam.GetString("remote_ota_url");
-    std::string remote_token = wifi_roam.GetString("remote_ota_token");
+    std::string remote_url = wifi_roam.GetString("rem_url");
+    std::string remote_token = wifi_roam.GetString("rem_tok");
     std::string home_ssid = wifi_roam.GetString("home_ssid");
     std::string current_ssid = GetCurrentStaSsid();
 
@@ -307,14 +307,14 @@ NetworkResult<> Ota::CheckVersion() {
         Settings wifi_write("wifi", true);
         cJSON *ro_url = cJSON_GetObjectItem(remote_fb, "ota_url");
         if (cJSON_IsString(ro_url) && IsValidUrl(ro_url->valuestring)) {
-            if (wifi_write.GetString("remote_ota_url") != ro_url->valuestring) {
-                wifi_write.SetString("remote_ota_url", ro_url->valuestring);
+            if (wifi_write.GetString("rem_url") != ro_url->valuestring) {
+                wifi_write.SetString("rem_url", ro_url->valuestring);
             }
         }
         cJSON *ro_tok = cJSON_GetObjectItem(remote_fb, "token");
         if (cJSON_IsString(ro_tok)) {
-            if (wifi_write.GetString("remote_ota_token") != ro_tok->valuestring) {
-                wifi_write.SetString("remote_ota_token", ro_tok->valuestring);
+            if (wifi_write.GetString("rem_tok") != ro_tok->valuestring) {
+                wifi_write.SetString("rem_tok", ro_tok->valuestring);
             }
         }
         cJSON *ro_ssid = cJSON_GetObjectItem(remote_fb, "home_ssid");

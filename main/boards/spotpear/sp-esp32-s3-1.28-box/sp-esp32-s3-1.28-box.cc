@@ -418,6 +418,7 @@ private:
     void InitializeButtons() {
         boot_button_.OnClick([this]() {
             auto& app = Application::GetInstance();
+            ESP_LOGI(TAG, "BOOT button clicked, state=%d", (int)app.GetDeviceState());
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 return;
             }
